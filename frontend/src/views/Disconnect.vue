@@ -15,6 +15,8 @@
             <th>在线</th>
             <th>断线起</th>
             <th>积压</th>
+            <th>待补条</th>
+            <th>上次上线处置</th>
           </tr>
         </thead>
         <tbody>
@@ -25,6 +27,8 @@
             </td>
             <td class="mono">{{ r.since || "—" }}</td>
             <td>{{ r.pending }}</td>
+            <td>{{ r.pending_rows }}</td>
+            <td class="mono">{{ r.last_online || "—" }}</td>
           </tr>
         </tbody>
       </table>

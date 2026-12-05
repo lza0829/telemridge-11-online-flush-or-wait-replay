@@ -21,6 +21,7 @@ class PolicyIn(BaseModel):
     downsample_n: int | None = None
     replay_window_sec: int | None = None
     frozen: str | None = None
+    online_pending: str | None = None
 
 
 class DeviceIn(BaseModel):
@@ -53,6 +54,16 @@ def list_devices():
 @router.post("/端名册/在线")
 def set_online(body: DeviceIn):
     with db() as conn:
+        dev = conn.execute(
+            "SELECT * FROM devices WHERE id=?", (body.device_id,)
+        ).fetchone()
+        if not dev:
+            raise HTTPException(404, "无此端")
+        pol = telem.get_policy(conn)
+        before = {
+            "online": dev["online"],
+            "pending": telem.pending_row_count(conn, body.device_id),
+        }
         conn.execute(
             "UPDATE devices SET online='是', last_seen=? WHERE id=?",
             (now(), body.device_id),
@@ -61,9 +72,28 @@ def set_online(body: DeviceIn):
             "UPDATE disconnects SET since=NULL WHERE device_id=?",
             (body.device_id,),
         )
-        telem.add_event(conn, body.device_id, "上线", "端名册")
+        outcome = telem.apply_online_pending(
+            conn, body.device_id, pol["online_pending"]
+        )
+        status_after = telem.status_counts(conn, body.device_id)
+        telem.add_event(
+            conn,
+            body.device_id,
+            "上线",
+            f"端名册|听法={outcome['mode']}|转在缓={outcome['converted']}"
+            f"|上线前待补={before['pending']}|上线后积压={outcome['pending_after']}",
+        )
         telem.refresh_verify(conn)
-        return {"ok": True}
+        return {
+            "ok": True,
+            "device_id": body.device_id,
+            "online": "是",
+            "mode": outcome["mode"],
+            "pending_before": before["pending"],
+            "pending_after": outcome["pending_after"],
+            "converted": outcome["converted"],
+            "status_counts": status_after,
+        }
 
 
 @router.post("/端名册/离线")
@@ -137,13 +167,18 @@ def set_policy(body: PolicyIn):
             if body.replay_window_sec is not None
             else pol["replay_window_sec"],
             "frozen": body.frozen or pol["frozen"],
+            "online_pending": body.online_pending
+            if body.online_pending is not None
+            else pol["online_pending"],
         }
         if fields["backpressure"] not in ("丢弃", "拒收", "降采样"):
             raise HTTPException(400, "背压模式无效")
+        if fields["online_pending"] not in telem.ONLINE_PENDING_MODES:
+            raise HTTPException(400, "上线待补听法无效")
         conn.execute(
             """
             UPDATE policy SET buffer_cap=?, soft_water=?, hard_water=?, backpressure=?,
-              downsample_n=?, replay_window_sec=?, frozen=? WHERE id=1
+              downsample_n=?, replay_window_sec=?, frozen=?, online_pending=? WHERE id=1
             """,
             (
                 fields["buffer_cap"],
@@ -153,6 +188,7 @@ def set_policy(body: PolicyIn):
                 fields["downsample_n"],
                 fields["replay_window_sec"],
                 fields["frozen"],
+                fields["online_pending"],
             ),
         )
         telem.add_event(conn, None, "改策略", str(fields))
@@ -179,7 +215,13 @@ def watermark():
 def disconnects():
     with db() as conn:
         rows = conn.execute(
-            "SELECT d.*, dev.name AS device_name, dev.online FROM disconnects d "
+            "SELECT d.*, dev.name AS device_name, dev.online, "
+            "  (SELECT COUNT(*) FROM buffer_rows b "
+            "   WHERE b.device_id=d.device_id AND b.status='待补') AS pending_rows, "
+            "  (SELECT e.detail FROM events e "
+            "   WHERE e.device_id=d.device_id AND e.kind='上线' "
+            "   ORDER BY e.id DESC LIMIT 1) AS last_online "
+            "FROM disconnects d "
             "JOIN devices dev ON dev.id=d.device_id ORDER BY d.device_id"
         ).fetchall()
         return [row_dict(r) for r in rows]
@@ -195,6 +237,7 @@ def replay_window():
         ).fetchall()
         return {
             "replay_window_sec": pol["replay_window_sec"],
+            "online_pending": pol["online_pending"],
             "pending": [row_dict(r) for r in pending],
         }
 
@@ -218,13 +261,10 @@ def replay_push(body: DeviceIn):
                 (r["device_id"], r["seq"], f"补传-{r['seq']}", now()),
             )
             sent += 1
+        # 补传只清积压，不改在线标志与断线起：入口仍是端名册上线
         conn.execute(
-            "UPDATE disconnects SET pending=0, since=NULL WHERE device_id=?",
-            (body.device_id,),
-        )
-        conn.execute(
-            "UPDATE devices SET online='是', last_seen=? WHERE id=?",
-            (now(), body.device_id),
+            "UPDATE disconnects SET pending=? WHERE device_id=?",
+            (telem.pending_row_count(conn, body.device_id), body.device_id),
         )
         telem.add_event(
             conn, body.device_id, "补传", f"sent={sent}|window={pol['replay_window_sec']}"
@@ -247,11 +287,14 @@ def list_acks():
 def post_ack(body: AckIn):
     with db() as conn:
         row = conn.execute(
-            "SELECT id FROM buffer_rows WHERE device_id=? AND seq=?",
+            "SELECT id, status FROM buffer_rows WHERE device_id=? AND seq=?",
             (body.device_id, body.seq),
         ).fetchone()
         if not row:
             raise HTTPException(404, "无此缓冲序")
+        if row["status"] == "待补":
+            # 仍等补传：该待补序在补传窗推送前不可被回执核登记/消化
+            raise HTTPException(409, "该序仍待补，须经补传窗推送")
         conn.execute(
             "UPDATE buffer_rows SET status='已发' WHERE device_id=? AND seq=?",
             (body.device_id, body.seq),
@@ -259,6 +302,12 @@ def post_ack(body: AckIn):
         conn.execute(
             "INSERT INTO acks(device_id, seq, cloud_ref, at) VALUES (?,?,?,?)",
             (body.device_id, body.seq, body.cloud_ref, now()),
+        )
+        # 消化该端积压：与真实待补行数对齐
+        pending_after = telem.pending_row_count(conn, body.device_id)
+        conn.execute(
+            "UPDATE disconnects SET pending=? WHERE device_id=?",
+            (pending_after, body.device_id),
         )
         telem.add_event(conn, body.device_id, "回执", f"seq={body.seq}")
         telem.refresh_verify(conn)

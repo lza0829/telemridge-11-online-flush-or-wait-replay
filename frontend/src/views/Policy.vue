@@ -20,6 +20,13 @@
             <option>是</option>
           </select>
         </label>
+        <label
+          >上线待补听法
+          <select v-model="form.online_pending">
+            <option>自动转在缓</option>
+            <option>仍等补传</option>
+          </select>
+        </label>
         <button @click="save">保存策略</button>
       </div>
       <p class="msg" :class="{ err }">{{ msg }}</p>
@@ -47,6 +54,7 @@ async function save() {
         hard_water: form.hard_water,
         replay_window_sec: form.replay_window_sec,
         frozen: form.frozen,
+        online_pending: form.online_pending,
       })
     );
     msg.value = "策略已保存";

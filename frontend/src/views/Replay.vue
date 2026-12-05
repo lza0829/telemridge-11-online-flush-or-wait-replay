@@ -8,7 +8,9 @@
       <button class="secondary" @click="load">刷新</button>
     </div>
     <div class="panel" v-if="data">
-      <p class="msg">补传窗秒：{{ data.replay_window_sec }} · 待补 {{ data.pending.length }} 条</p>
+      <p class="msg">
+        补传窗秒：{{ data.replay_window_sec }} · 待补 {{ data.pending.length }} 条 · 上线待补听法：{{ data.online_pending }}
+      </p>
       <div class="row">
         <label
           >端编号

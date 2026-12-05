@@ -53,11 +53,17 @@ async function load() {
 }
 async function online(id) {
   try {
-    await api.post("/端名册/在线", { device_id: id });
+    const r = await api.post("/端名册/在线", { device_id: id });
+    const s = r.status_counts || {};
+    msg.value =
+      `上线 ${id} · 听法=${r.mode} · 上线前待补=${r.pending_before}` +
+      ` → 上线后积压=${r.pending_after}（转在缓 ${r.converted}）` +
+      ` · 行态 在缓${s["在缓"] ?? 0}/待补${s["待补"] ?? 0}/已发${s["已发"] ?? 0}`;
     await load();
   } catch (e) {
     err.value = true;
-    msg.value = String(e.message || e);
+    msg.value = `标在线未确认：${String(e.message || e)}（在线标志与待补保持原状）`;
+    await load();
   }
 }
 async function offline(id) {

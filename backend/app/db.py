@@ -41,7 +41,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
           backpressure TEXT NOT NULL,
           downsample_n INTEGER NOT NULL,
           replay_window_sec INTEGER NOT NULL,
-          frozen TEXT NOT NULL DEFAULT '否'
+          frozen TEXT NOT NULL DEFAULT '否',
+          online_pending TEXT NOT NULL DEFAULT '仍等补传'
         );
         CREATE TABLE IF NOT EXISTS buffer_rows(
           id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -86,3 +87,9 @@ def init_schema(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    # 旧库补列：上线待补听法
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(policy)").fetchall()}
+    if "online_pending" not in cols:
+        conn.execute(
+            "ALTER TABLE policy ADD COLUMN online_pending TEXT NOT NULL DEFAULT '仍等补传'"
+        )

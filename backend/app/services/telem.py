@@ -7,6 +7,54 @@ def get_policy(conn: sqlite3.Connection) -> sqlite3.Row:
     return conn.execute("SELECT * FROM policy WHERE id=1").fetchone()
 
 
+ONLINE_PENDING_MODES = ("自动转在缓", "仍等补传")
+
+
+def pending_row_count(conn: sqlite3.Connection, device_id: int) -> int:
+    row = conn.execute(
+        "SELECT COUNT(*) AS c FROM buffer_rows WHERE device_id=? AND status='待补'",
+        (device_id,),
+    ).fetchone()
+    return int(row["c"] or 0)
+
+
+def status_counts(conn: sqlite3.Connection, device_id: int) -> dict:
+    counts = {"在缓": 0, "待补": 0, "已发": 0}
+    for r in conn.execute(
+        "SELECT status, COUNT(*) AS c FROM buffer_rows WHERE device_id=? GROUP BY status",
+        (device_id,),
+    ).fetchall():
+        counts[r["status"]] = int(r["c"])
+    return counts
+
+
+def apply_online_pending(conn: sqlite3.Connection, device_id: int, mode: str) -> dict:
+    """标上线后处置该端的待补行。
+
+    自动转在缓：待补行转成可被普通回执消化的“在缓”，积压清零。
+    仍等补传：待补行与积压原样保留，直到补传窗推送。
+    两种听法互斥，积压计数始终与该端实际待补行数对齐。
+    """
+    if mode == "自动转在缓":
+        cur = conn.execute(
+            "UPDATE buffer_rows SET status='在缓' WHERE device_id=? AND status='待补'",
+            (device_id,),
+        )
+        converted = cur.rowcount
+        pending_after = 0
+    elif mode == "仍等补传":
+        converted = 0
+        pending_after = pending_row_count(conn, device_id)
+    else:
+        raise ValueError(f"未知上线待补听法: {mode}")
+    # 积压计数只对齐本端，不牵动他端
+    conn.execute(
+        "UPDATE disconnects SET pending=? WHERE device_id=?",
+        (pending_after, device_id),
+    )
+    return {"mode": mode, "converted": converted, "pending_after": pending_after}
+
+
 def active_depth(conn: sqlite3.Connection) -> int:
     row = conn.execute(
         "SELECT COUNT(*) AS c FROM buffer_rows WHERE status IN ('在缓','待补')"
